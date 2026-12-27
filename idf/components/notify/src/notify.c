@@ -57,6 +57,7 @@ static void notify_worker(void *arg)
 
 void notify_init(void)
 {
+    push_init_heap_diagnostics();
     QueueHandle_t queue = xQueueCreate(NOTIFY_QUEUE_DEPTH, sizeof(notify_job_t *));
     if (!queue) {
         log_line("通知队列创建失败");

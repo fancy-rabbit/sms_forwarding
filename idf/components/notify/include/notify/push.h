@@ -5,6 +5,9 @@
 #include "core/config.h"
 #include "core/sbuf.h"
 
+/** 启动时注册 HTTP 推送的堆分配失败诊断。 */
+void push_init_heap_diagnostics(void);
+
 /**
  * 根据 Server酱 SendKey 构造推送 URL（支持 Max / SC3 / Turbo）：
  *  - scx-<uid>-<key>  -> https://<uid>.max.ft07.com/<sendkey>.send（严格区分大小写）

@@ -10,9 +10,10 @@
 #include "core/log.h"
 #include "core/sbuf.h"
 #include "core/util.h"
+#include "esp_attr.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
-#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -246,6 +247,41 @@ typedef struct {
     size_t len;
 } http_body_t;
 
+typedef struct {
+    unsigned count;
+    size_t largest_size;
+    uint32_t largest_caps;
+} http_alloc_failures_t;
+
+static bool s_alloc_hook_ready;
+/* 网页测试与通知 worker 可能同时推送，分别记录各自的请求。 */
+static __thread http_alloc_failures_t *s_active_alloc_failures;
+
+static void IRAM_ATTR record_alloc_failure(size_t size, uint32_t caps, const char *function_name)
+{
+    (void)function_name;
+    if (xPortInIsrContext()) {
+        return;
+    }
+    http_alloc_failures_t *failures = s_active_alloc_failures;
+    if (failures) {
+        failures->count++;
+        if (size > failures->largest_size) {
+            failures->largest_size = size;
+            failures->largest_caps = caps;
+        }
+    }
+}
+
+void push_init_heap_diagnostics(void)
+{
+    esp_err_t err = heap_caps_register_failed_alloc_callback(record_alloc_failure);
+    s_alloc_hook_ready = (err == ESP_OK);
+    if (!s_alloc_hook_ready) {
+        log_line("推送堆分配诊断注册失败: %s", esp_err_to_name(err));
+    }
+}
+
 /* esp_http_client_perform() 会自己把响应体读掉，不留给 esp_http_client_read_response()。
  * 所以在事件回调里顺手存一份，用来做业务成功判断。 */
 static esp_err_t http_on_data(esp_http_client_event_t *evt)
@@ -288,11 +324,32 @@ static bool execute_once(const push_channel_t *ch, const push_request_t *req,
         esp_http_client_set_post_field(client, sbuf_cstr(&req->body), (int)req->body.len);
     }
 
-    bool ok = false;
+    log_line("[%s] 请求前堆：可用 %zu B，最大连续块 %zu B", name,
+             heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    http_alloc_failures_t alloc_failures = {0};
+    s_active_alloc_failures = &alloc_failures;
     esp_err_t err = esp_http_client_perform(client);
+    s_active_alloc_failures = NULL;
+    if (alloc_failures.count > 0) {
+        log_line("[%s] 请求期间堆分配失败 %u 次，最大申请 %zu B（caps=0x%X）", name,
+                 alloc_failures.count, alloc_failures.largest_size, (unsigned)alloc_failures.largest_caps);
+    } else if (err != ESP_OK && s_alloc_hook_ready) {
+        log_line("[%s] 请求期间当前任务未捕获到堆分配失败", name);
+    }
+
+    bool ok = false;
     if (err != ESP_OK) {
-        log_line("[%s] HTTP 请求失败: %s（errno=%d，可用堆=%u KB）", name, esp_err_to_name(err),
-                 esp_http_client_get_errno(client), (unsigned)(esp_get_free_heap_size() / 1024));
+        int sock_errno = esp_http_client_get_errno(client);
+        int mbedtls_err = 0;
+        int verify_flags = 0;
+        esp_err_t tls_err = esp_http_client_get_and_clear_last_tls_error(client, &mbedtls_err,
+                                                                       &verify_flags);
+        log_line("[%s] HTTP 请求失败: %s（errno=%d，可用堆=%zu B）", name, esp_err_to_name(err),
+                 sock_errno, heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        log_line("[%s] 底层错误: ESP-TLS=%s (0x%X), mbedTLS=%d, 证书校验标志=0x%X", name,
+                 esp_err_to_name(tls_err), (unsigned)tls_err, mbedtls_err, (unsigned)verify_flags);
         *status_out = 0;
         esp_http_client_cleanup(client);
         return false;
